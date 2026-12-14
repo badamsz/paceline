@@ -310,3 +310,7 @@ CI (`.github/workflows/ci.yml`) runs ruff and the tests on Python 3.11 to 3.15 a
 4. Projects that take paceline as a submodule move to the tag: Renovate's git-submodules manager does it when `.gitmodules` sets `branch` to the current tag. By hand: `git -C packages/paceline fetch --tags && git -C packages/paceline checkout v0.3.0`, set `branch = v0.3.0` in `.gitmodules`, and `git add .gitmodules packages/paceline`.
 
 Renovate (`renovate.json`) keeps the GitHub Actions current, automerging minor and patch updates once CI passes.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
