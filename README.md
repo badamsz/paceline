@@ -2,7 +2,7 @@
 
 Rate pacing, retries and paced parallel fetching for API ingests. Python 3.11+, standard library only, threads (not asyncio).
 
-paceline came out of vulndash's CrowdStrike Spotlight ingest, which pages about 700,000 findings through 24 parallel cursors, and its FreshService sync, which shares one per-minute allowance with every other integration on the key. The machinery is not specific to either API, so it lives here, with no vulndash imports, for any project that pulls a lot of data from rate-limited APIs.
+It was built for ingests that page hundreds of thousands of records through a couple of dozen parallel cursors, and for syncs that share one per-minute allowance with every other integration on the same API key. Nothing in it is specific to one API: you describe what a response means, and paceline handles the pacing, retries and parallelism. Use it in any project that pulls a lot of data from rate-limited APIs.
 
 | You want to | Use |
 | --- | --- |
@@ -34,7 +34,7 @@ pip install ./paceline-0.2.0-py3-none-any.whl
 
 In a pyproject.toml: `dependencies = ["paceline @ git+https://github.com/badamsz/paceline@v0.2.0"]`.
 
-vulndash takes it as a git submodule at `packages/paceline`, pinned to a release commit, and ships it inside its own distribution, so its Docker and Azure DevOps builds need no access to an index or to git inside the build.
+A project can also take it as a git submodule pinned to a release tag and ship it inside its own distribution (add the submodule's `src` to its package search path), so its image builds need no index or git access.
 
 ## The idea in one call
 
@@ -83,7 +83,7 @@ Every gate has `before(key, sleep) -> token` and `after(token, outcome) -> wait 
 ### AdaptiveLimiter: concurrency that follows the API
 
 ```python
-limiter = paceline.AdaptiveLimiter("spotlight", start=4, maximum=24)
+limiter = paceline.AdaptiveLimiter("search", start=4, maximum=24)
 ```
 
 - Grows by one slot per round of healthy calls while every slot is in use, after a 15 s cooldown from the last decrease.
@@ -102,7 +102,7 @@ start = paceline.suggest_start(last_runs_stats_newest_first, default=4, maximum=
 ### HeaderPacer: a shared per-minute allowance
 
 ```python
-pacer = paceline.HeaderPacer(name="FreshService", total_header="X-Ratelimit-Total",
+pacer = paceline.HeaderPacer(name="helpdesk", total_header="X-Ratelimit-Total",
                              remaining_header="X-Ratelimit-Remaining")
 pacer.load(saved_limits)            # endpoint limits learned on earlier runs
 resp = paceline.call(lambda: client.get("/api/v2/assets"), classify, gate=pacer, key="GET /api/v2/assets",
@@ -178,7 +178,7 @@ n = paceline.drain(batches(), write, workers=4, backlog=8, after_each=report_pro
 - `after_each()` runs on your thread after each hand-over, for progress reports.
 - The first exception, from a worker or from `items`, stops the reading. Items already running finish, queued ones are dropped, and the exception is raised from `drain`. It returns how many items ran.
 
-vulndash's Trino archive uses it to write each day's snapshot rows: batches of `INSERT ... VALUES` built from a Postgres cursor, one Iceberg staging table per worker so their commits never conflict.
+A typical use is copying a day's rows to a warehouse: batches of `INSERT ... VALUES` built from a Postgres cursor, with one staging table per worker so their commits never conflict.
 
 ## Pagers
 
@@ -291,7 +291,7 @@ Where no `sleep` is passed, paceline looks up `time.sleep` at call time, so `mon
 ## Versions
 
 - **0.2.0:** `drain` for parallel writes; `by_link`, `links` and `next_link` for Link-header paging; `paceline.aio` (async `call`, `poll`, `fan_out`, `drain` and pagers, `abefore` on every gate, `Steps.arun`). Nothing in 0.1.0 changed.
-- **0.1.0:** first version, taken out of vulndash. From 0.2.0 it lives in its own repo, history included.
+- **0.1.0:** first version.
 
 ## Running the tests
 
@@ -307,6 +307,6 @@ CI (`.github/workflows/ci.yml`) runs ruff and the tests on Python 3.11 to 3.15 a
 1. Bump `version` in `pyproject.toml` and add a line under Versions.
 2. Merge to `main`, then tag it: `git tag v0.3.0 && git push origin v0.3.0`.
 3. CI checks the tag matches the version and makes a GitHub release with the wheel and sdist.
-4. vulndash's Renovate opens a PR moving its `packages/paceline` submodule to the new tag (it tracks tags, not `main`). By hand: `git -C packages/paceline fetch --tags && git -C packages/paceline checkout v0.3.0`, set `branch = v0.3.0` in `.gitmodules`, and `git add .gitmodules packages/paceline`.
+4. Projects that take paceline as a submodule move to the tag: Renovate's git-submodules manager does it when `.gitmodules` sets `branch` to the current tag. By hand: `git -C packages/paceline fetch --tags && git -C packages/paceline checkout v0.3.0`, set `branch = v0.3.0` in `.gitmodules`, and `git add .gitmodules packages/paceline`.
 
 Renovate (`renovate.json`) keeps the GitHub Actions current, automerging minor and patch updates once CI passes.

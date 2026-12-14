@@ -47,7 +47,7 @@ def retry_after(headers: Headers, now: float | None = None,
     """Seconds the server asked us to wait, or None when it didn't say.
 
     epoch_header names a header holding the Unix time to wait until, as
-    CrowdStrike sends; it wins over Retry-After, which may be a number of
+    some APIs send; it wins over Retry-After, which may be a number of
     seconds or an HTTP date (RFC 9110). Pass epoch_header=None to skip it.
     """
     now = time.time() if now is None else now

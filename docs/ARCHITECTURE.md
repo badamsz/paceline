@@ -23,7 +23,7 @@ flowchart LR
         pollnode[poll]
     end
     apinode[(Rate-limited API)]
-    storenode[(Write target<br/>Trino, warehouse)]
+    storenode[(Write target<br/>database, warehouse)]
 
     workitems --> fanout --> pagers --> retrycall
     retrycall -- before --> gates
@@ -87,49 +87,45 @@ Every attempt reports to the gate, retries included. That is what lets a limiter
 
 ## Design decisions
 
-**Threads, not asyncio.** The clients this was built around (FalconPy, httpx's sync client, psycopg) are synchronous, and the consumer usually holds one database connection. Threads let workers block in a gate without colouring every function `async`. `fan_out` brings results back to the caller's thread, so the connection is only ever used from one place.
+**Threads, not asyncio.** The clients this was built around (vendor SDKs, httpx's sync client, psycopg) are synchronous, and the consumer usually holds one database connection. Threads let workers block in a gate without colouring every function `async`. `fan_out` brings results back to the caller's thread, so the connection is only ever used from one place.
 
 **Gates are separate from retry.** A gate decides when a call may start; the retry loop decides whether to try again. Keeping them apart means one retry loop serves an adaptive limiter, a header pacer and a fixed window alike, and `Chain` can combine them. The gate gets a say in the wait (`after()` returns one), because only the pacer knows that a 429 paused every caller on the account.
 
-**`classify` is the only API-specific code.** APIs disagree about what a status means: NVD sends 403 when rate limiting, Spotlight answers an expired cursor with 404, FreshService sends a 429 when one endpoint's hidden limit is hit. Rather than options for each, the caller maps a response to one of four kinds. `other` exists so a refusal (403, 404) neither counts as load nor gets retried.
+**`classify` is the only API-specific code.** APIs disagree about what a status means: NVD sends 403 when rate limiting, one search API answers an expired cursor with 404, a helpdesk API sends a 429 when one endpoint's hidden limit is hit. Rather than options for each, the caller maps a response to one of four kinds. `other` exists so a refusal (403, 404) neither counts as load nor gets retried.
 
 **Concurrency adapts by AIMD.** `AdaptiveLimiter` adds one slot per round of healthy, saturated calls and cuts sharply on pushback, the same shape as TCP congestion control. Growth only happens while every slot is busy, so an idle limiter doesn't drift up to its maximum. Several calls failing at once count as one signal (decreases within a second are merged). Latency is compared only between calls of similar size, because a short last page or a count call would make full pages look slow.
 
 **Learning across runs.** An adaptive limit that restarts at a guess every run wastes the first minutes. `stats()` rows are meant to be saved, and `suggest_start` takes the median of where the last five runs settled, starting lower after a throttled run and ignoring runs held at a lower cap. `HeaderPacer` does the same for per-endpoint limits with `dump()`/`load()`.
 
-**The pool size is fixed; the allowed count moves.** `fan_out` starts `workers` threads once and asks `allowed()` before each item. Shrinking means workers wait instead of exiting, so the limit can rise again without new threads. Each worker reads an item to its end before taking another, because paging cursors expire (Spotlight's after about 15 minutes) and a half-read cursor that sits idle is the usual way to lose one.
+**The pool size is fixed; the allowed count moves.** `fan_out` starts `workers` threads once and asks `allowed()` before each item. Shrinking means workers wait instead of exiting, so the limit can rise again without new threads. Each worker reads an item to its end before taking another, because paging cursors expire (some after about 15 minutes) and a half-read cursor that sits idle is the usual way to lose one.
 
-**Writes go the other way: drain.** `fan_out` takes its items up front, which suits a few hundred time windows but not millions of rows. `drain` reads its items lazily on the caller's thread (so they can come straight off a database cursor, which isn't thread-safe) and hands them to workers through a queue sized so that at most `backlog` are read and unfinished. Each worker keeps a fixed slot number, so a per-worker resource needs no pool or lock: vulndash's archive gives each slot its own Iceberg staging table, which is what stopped parallel INSERTs from losing commits to each other. A failure stops the reading at once but lets running items finish, so nothing is left half-sent when `drain` raises.
+**Writes go the other way: drain.** `fan_out` takes its items up front, which suits a few hundred time windows but not millions of rows. `drain` reads its items lazily on the caller's thread (so they can come straight off a database cursor, which isn't thread-safe) and hands them to workers through a queue sized so that at most `backlog` are read and unfinished. Each worker keeps a fixed slot number, so a per-worker resource needs no pool or lock: giving each slot its own staging table is what stops parallel INSERTs into a table format with optimistic commits (such as Iceberg) from losing commits to each other. A failure stops the reading at once but lets running items finish, so nothing is left half-sent when `drain` raises.
 
 **Bounded hand-off.** The queue between workers and the caller holds one result by default. A slow consumer then slows the workers instead of piling pages up in memory: memory stays near one page per worker.
 
-**Work can change shape.** `run` may return replacement items. Spotlight splits a time window in half when its cursor expires; the same mechanism retries an item whole or splits an ID batch around a bad ID. Already-emitted pages come again after a split, so consumers keep one copy by ID.
+**Work can change shape.** `run` may return replacement items. A windowed export splits a time window in half when its cursor expires; the same mechanism retries an item whole or splits an ID batch around a bad ID. Already-emitted pages come again after a split, so consumers keep one copy by ID.
 
-**Failure recovery is a hook, not a framework.** `Steps` knows nothing about databases: it reruns a step when `is_lost(exc)` says so and calls `recover()`. The caller decides what reconnecting means (vulndash waits for the CNPG primary, retakes its advisory lock and restages from the `Spool`). Steps must be idempotent; a step that loses the connection `max_losses` times gives up, because it may be what is knocking the server over.
+**Failure recovery is a hook, not a framework.** `Steps` knows nothing about databases: it reruns a step when `is_lost(exc)` says so and calls `recover()`. The caller decides what reconnecting means (for example: wait for the database primary, retake an advisory lock and restage from the `Spool`). Steps must be idempotent; a step that loses the connection `max_losses` times gives up, because it may be what is knocking the server over.
 
 **asyncio beside threads, not instead.** Async clients are common enough to support, but rewriting the threaded core as async would push `async` into every sync caller. So `aio` is a second front end over the same state. The rule that makes it possible: a gate holds its lock only to read and book state, never while waiting. Each gate splits its wait into a booking step that returns the seconds to wait (`HeaderPacer.reserve`, `Interval.reserve`, `AdaptiveLimiter.try_acquire`) and a sleep, which is `time.sleep` in `before` and `await asyncio.sleep` in `abefore`. One gate can then serve threads and tasks at once. `AdaptiveLimiter` has nothing to book while it's full, so an async caller polls for a slot every `POLL_S` (50 ms) instead of waiting on the condition the threads use; a pause is still one sleep. The retry rules (`_retry_wait`, `_give_up`) are shared, so a sync and an async call give up in the same cases. A gate without `abefore` runs its `before` in a worker thread (`aio.gate_before`), so home-made gates keep working.
 
 **Testable without waiting.** Every component takes `clock` and `sleep` (an async `sleep` in `aio` and `abefore`). When none is given, `time.sleep` or `asyncio.sleep` is looked up at call time, not bound at import, so patching it in a test works. The async tests run each case with `asyncio.run`, so they need no pytest plugin.
 
-## How vulndash uses it
+## Typical uses
 
-| vulndash | paceline |
+| Job | paceline |
 | --- | --- |
-| `falcon._call_with_retry` | `call` with an `AdaptiveLimiter` per endpoint; 429 and 5xx retried after `X-RateLimit-RetryAfter`, else 1 s, 2 s, 4 s |
-| `SpotlightSource._parallel` | `fan_out` over time windows, `allowed` from the Spotlight limiter, expired windows split in two |
-| `SpotlightSource._stream` | `by_cursor` |
-| `throttle.AdaptiveLimiter`, `suggest_start` | re-exported from `gates` |
-| `freshservice.Pacer`, `freshservice.request` | `HeaderPacer` with FreshService's header names; `call` with `gate_waits` |
-| `assets._pages` | `by_page_number` |
-| `sources.Http` | `call` with `Backoff(base=delay)` on 403, 429, 5xx and network errors |
-| `sources.RateLimit` (Cisco openVuln) | `WindowLimit` |
-| `ingest._Spool` | `Spool` |
-| `ingest._Link.call` | `Steps`, with reconnect, lock and restage as `recover` |
-| `db.wait_for_database` | `poll` |
-| `archive._insert` (Trino archive writes) | `drain`, one staging table per slot, batches built from the Postgres cursor on the caller's thread |
-| `enrich._work` (NVD and vendor patch lookups) | `Interval` per source: 6.2 s between NVD calls without a key, 0.7 s with one, 0.3 s between live vendor calls; lookups answered from a cached feed aren't held up |
-
-vulndash itself is synchronous, so it doesn't use `aio`.
+| A search API with per-endpoint rate headers | `call` with an `AdaptiveLimiter` per endpoint; 429 and 5xx retried after the server's retry time, else 1 s, 2 s, 4 s |
+| A big export split into time windows | `fan_out` over the windows, `allowed` from the limiter, a window whose cursor expires split in two |
+| Each window's cursor pagination | `by_cursor` |
+| A helpdesk or asset API sharing a per-minute allowance with other integrations | `HeaderPacer` with that API's header names; `call` with `gate_waits` |
+| Page-numbered listings | `by_page_number` |
+| Public feeds that refuse with 403 or 429 when busy | `call` with `Backoff(base=delay)` on 403, 429, 5xx and network errors |
+| A vendor API with per-second and per-minute caps | `WindowLimit` |
+| Keeping fetched pages to restage after a lost database connection | `Spool`, and `Steps` with reconnect and restage as `recover` |
+| Waiting for a database to come back after a restart | `poll` |
+| Writing millions of rows to a warehouse in parallel | `drain`, one staging table per slot, batches built from a database cursor on the caller's thread |
+| Enrichment lookups against several sources | `Interval` per source (for example 6.2 s between NVD calls without a key, 0.7 s with one); lookups answered from a local cache aren't held up |
 
 ## Extending it
 
