@@ -25,7 +25,7 @@ How the parts fit together, and why they work the way they do, is in [docs/ARCHI
 paceline isn't on PyPI (that name there isn't ours, so never `pip install paceline` from an index). Install it from this repo, pinned to a release tag:
 
 ```sh
-# The repo is private, so pip needs git credentials for github.com
+# A release tag straight from GitHub
 pip install "paceline @ git+https://github.com/badamsz/paceline@v0.2.0"
 
 # Or the wheel attached to the GitHub release
