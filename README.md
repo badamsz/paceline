@@ -22,22 +22,19 @@ How the parts fit together, and why they work the way they do, is in [docs/ARCHI
 
 ## Install
 
-Inside the vulndash repo nothing is needed: vulndash's `pyproject.toml` ships paceline from this folder.
-
-In another project, pick one:
+paceline isn't on PyPI (that name there isn't ours, so never `pip install paceline` from an index). Install it from this repo, pinned to a release tag:
 
 ```sh
-# From a checkout of the vulndash repo
-pip install ./packages/paceline
+# The repo is private, so pip needs git credentials for github.com
+pip install "paceline @ git+https://github.com/badamsz/paceline@v0.2.0"
 
-# Straight from git (the repo is private, so pip needs credentials for it)
-pip install "paceline @ git+https://github.com/badamsz/vulndash#subdirectory=packages/paceline"
-
-# Or give it a repo of its own, history included
-git subtree split --prefix=packages/paceline -b paceline
+# Or the wheel attached to the GitHub release
+pip install ./paceline-0.2.0-py3-none-any.whl
 ```
 
-Don't `pip install paceline` from PyPI: that name isn't ours there, and nothing here is published.
+In a pyproject.toml: `dependencies = ["paceline @ git+https://github.com/badamsz/paceline@v0.2.0"]`.
+
+vulndash takes it as a git submodule at `packages/paceline`, pinned to a release commit, and ships it inside its own distribution, so its Docker and Azure DevOps builds need no access to an index or to git inside the build.
 
 ## The idea in one call
 
@@ -294,13 +291,20 @@ Where no `sleep` is passed, paceline looks up `time.sleep` at call time, so `mon
 ## Versions
 
 - **0.2.0:** `drain` for parallel writes; `by_link`, `links` and `next_link` for Link-header paging; `paceline.aio` (async `call`, `poll`, `fan_out`, `drain` and pagers, `abefore` on every gate, `Steps.arun`). Nothing in 0.1.0 changed.
-- **0.1.0:** first version, taken out of vulndash.
+- **0.1.0:** first version, taken out of vulndash. From 0.2.0 it lives in its own repo, history included.
 
 ## Running the tests
 
 ```sh
-pip install -e "./packages/paceline[test]"
-pytest packages/paceline/tests
+pip install -e ".[test]"
+pytest
 ```
 
-In the vulndash repo, the main `pytest` run includes them.
+CI (`.github/workflows/ci.yml`) runs ruff and the tests on Python 3.11 to 3.15 and builds the wheel and sdist.
+
+## Releasing
+
+1. Bump `version` in `pyproject.toml` and add a line under Versions.
+2. Merge to `main`, then tag it: `git tag v0.3.0 && git push origin v0.3.0`.
+3. CI checks the tag matches the version and makes a GitHub release with the wheel and sdist.
+4. In vulndash, move the submodule to the tag: `git -C packages/paceline fetch --tags && git -C packages/paceline checkout v0.3.0 && git add packages/paceline`.
