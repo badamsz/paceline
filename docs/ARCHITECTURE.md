@@ -7,32 +7,32 @@ paceline splits a paced ingest into small parts that each do one job and meet at
 ```mermaid
 flowchart LR
     subgraph caller[Your code]
-        items[work items<br/>windows, ID ranges]
-        classify[classify<br/>response → Outcome]
-        sink[sink<br/>database, files]
+        workitems[work items<br/>windows, ID ranges]
+        classifyfn[classify<br/>response → Outcome]
+        sinknode[sink<br/>database, files]
     end
     subgraph paceline
-        fan[fan_out<br/>worker threads]
-        pager[by_cursor / by_page_number / by_offset]
-        call[retry.call<br/>RetryPolicy, Backoff]
-        gate{{gate<br/>AdaptiveLimiter · HeaderPacer ·<br/>WindowLimit · Interval · Chain}}
-        spool[Spool]
-        steps[Steps]
-        poll[poll]
+        fanout[fan_out<br/>worker threads]
+        pagers[by_cursor / by_page_number / by_offset]
+        retrycall[retry.call<br/>RetryPolicy, Backoff]
+        gates{{gate<br/>AdaptiveLimiter · HeaderPacer ·<br/>WindowLimit · Interval · Chain}}
+        spoolnode[Spool]
+        stepsnode[Steps]
+        pollnode[poll]
     end
-    api[(Rate-limited API)]
+    apinode[(Rate-limited API)]
 
-    items --> fan --> pager --> call
-    call -- before --> gate
-    call --> api
-    api --> classify --> call
-    call -- after: Outcome --> gate
-    gate -. current limit .-> fan
-    fan -- pages, on your thread --> sink
-    fan -- pages --> spool
-    steps -- rerun step, recover --> sink
-    spool -. replay after a loss .-> sink
-    poll -. reconnect .-> sink
+    workitems --> fanout --> pagers --> retrycall
+    retrycall -- before --> gates
+    retrycall --> apinode
+    apinode --> classifyfn --> retrycall
+    retrycall -- "after(Outcome)" --> gates
+    gates -. current limit .-> fanout
+    fanout -- pages, on your thread --> sinknode
+    fanout -- pages --> spoolnode
+    stepsnode -- rerun step, recover --> sinknode
+    spoolnode -. replay after a loss .-> sinknode
+    pollnode -. reconnect .-> sinknode
 ```
 
 | Module | Holds | Depends on |
