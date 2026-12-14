@@ -12,11 +12,13 @@ paceline came out of vulndash's CrowdStrike Spotlight ingest, which pages about 
 | Retry 429s and 5xx the same way for every API | `call()` with a `RetryPolicy` |
 | Wait for a database or service to come back | `poll()` |
 | Page many cursors in parallel and consume the pages on one thread | `fan_out()` |
-| Walk cursor, page-number or offset pagination | `by_cursor()`, `by_page_number()`, `by_offset()` |
+| Produce batches on one thread (from a database cursor) and write them in parallel | `drain()` |
+| Walk cursor, page-number, offset or Link-header pagination | `by_cursor()`, `by_page_number()`, `by_offset()`, `by_link()` |
+| Do any of the above from asyncio | `paceline.aio` |
 | Keep a local copy of fetched pages to replay after a failure | `Spool` |
 | Rerun a job's steps when a connection drops | `Steps` |
 
-How the parts fit together, and why they work the way they do, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). A complete, runnable ingest is in [examples/paced_ingest.py](examples/paced_ingest.py).
+How the parts fit together, and why they work the way they do, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). A complete, runnable ingest is in [examples/paced_ingest.py](examples/paced_ingest.py), and an asyncio one that pages by Link header and writes with `drain` is in [examples/async_ingest.py](examples/async_ingest.py).
 
 ## Install
 
@@ -151,15 +153,56 @@ for rows in paceline.fan_out(windows, run, workers=24, allowed=lambda: limiter.c
 - `run` returns replacement items to split work or retry it. Pages emitted before a split come again, so keep one copy downstream (by ID).
 - The first exception in a worker stops the others and is raised from your `for` loop. Leaving the loop early (`break`) stops the workers too.
 
+## Parallel writing: drain
+
+`drain(items, run, workers=)` is `fan_out` turned around, for writes. Your thread produces the items, lazily, and workers send them:
+
+```python
+def batches():                           # your thread: reads the database cursor
+    batch = []
+    for row in cursor:
+        batch.append(row)
+        if len(batch) == 5000:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+stages = ["stage_0", "stage_1", "stage_2", "stage_3"]
+
+def write(batch, slot):                  # a worker thread
+    insert(stages[slot], batch)          # slot: this worker's number, kept for its life
+
+n = paceline.drain(batches(), write, workers=4, backlog=8, after_each=report_progress)
+```
+
+- `items` is read one at a time on your thread, so a stream of millions never sits in memory. At most `backlog` items (default `workers * 2`) are read and not yet finished.
+- `slot` is the worker's number, 0 to `workers - 1`. A worker keeps it, so a per-worker resource (a connection, a staging table) needs no locking.
+- `after_each()` runs on your thread after each hand-over, for progress reports.
+- The first exception, from a worker or from `items`, stops the reading. Items already running finish, queued ones are dropped, and the exception is raised from `drain`. It returns how many items ran.
+
+vulndash's Trino archive uses it to write each day's snapshot rows: batches of `INSERT ... VALUES` built from a Postgres cursor, one Iceberg staging table per worker so their commits never conflict.
+
 ## Pagers
 
 ```python
 paceline.by_cursor(lambda cursor: (items, next_cursor))        # first call gets None
 paceline.by_page_number(lambda page: items, per_page=100, max_pages=1000)
 paceline.by_offset(lambda offset: (items, total))
+paceline.by_link(lambda url: (items, response.headers), first="https://api.example.com/items?per_page=100")
 ```
 
-Each yields non-empty pages and stops at an empty or short page, at the end of the cursor, at `total`, or at `max_pages`.
+Each yields non-empty pages and stops at an empty or short page, at the end of the cursor, at `total`, at the last Link, or at `max_pages`.
+
+`by_link` follows the `rel="next"` URL in the `Link` header (RFC 8288), as GitHub, GitLab and many REST APIs send. Relative URLs are resolved against the page they came from, and a next link that points back at a page already read stops it. To read the header yourself, `paceline.links(headers, base_url)` returns `{rel: url}` and `paceline.next_link(headers, base_url)` the next URL. When the next URL is in the response body instead (an OData `@odata.nextLink`, a HAL `_links.next`), use `by_cursor` with the URL as the cursor:
+
+```python
+def fetch(url):
+    body = client.get(url or first_url).json()
+    return body["value"], body.get("@odata.nextLink")
+
+pages = paceline.by_cursor(fetch)
+```
 
 ## Recovering from failures
 
@@ -181,6 +224,56 @@ conn = paceline.poll(try_connect, max_wait=900)   # try_connect() -> (conn or No
 
 `poll` backs off 1 s, 2 s, 4 s and so on, capped at 30 s, and raises `TimedOut` with the last reason once the next wait would pass `max_wait`.
 
+## asyncio
+
+`paceline.aio` has the same parts for async clients (httpx.AsyncClient, aiohttp, asyncpg). The gates, `Outcome`, `classify`, `Spool` and the header helpers are shared; what waits is async:
+
+| Threads | asyncio |
+| --- | --- |
+| `paceline.call(fn, ...)` | `await aio.call(fn, ...)`, `fn` returns an awaitable |
+| `paceline.poll(probe, ...)` | `await aio.poll(probe, ...)` |
+| `for x in paceline.fan_out(items, run, ...)` | `async for x in aio.fan_out(items, run, ...)`, with `await run(item, emit)` and `await emit(x)` |
+| `paceline.drain(items, run, ...)` | `await aio.drain(items, run, ...)`, `items` plain or async |
+| `paceline.by_cursor(fetch)` and the other pagers | `aio.by_cursor(fetch)` and so on, `async for` with an async `fetch` |
+| `steps.run(what, fn)` | `await steps.arun(what, fn)`, `recover` plain or async |
+| `gate.before(key, sleep)` | `await gate.abefore(key, sleep)`, or `await aio.gate_before(gate, key)` for any gate |
+
+```python
+import contextlib
+
+import httpx
+import paceline
+from paceline import aio
+
+limiter = paceline.AdaptiveLimiter("items", start=4, maximum=16)
+
+
+async def main(windows):
+    async with httpx.AsyncClient(base_url="https://api.example.com", timeout=30) as client:
+
+        async def read(window, emit):
+            async def page(cursor):
+                resp = await aio.call(lambda: client.get("/items", params={"window": window, "after": cursor}),
+                                      classify, gate=limiter)
+                body = resp.json()
+                return body["items"], body.get("next")
+
+            async for rows in aio.by_cursor(page):
+                if not await emit(rows):
+                    return None
+
+        async with contextlib.aclosing(aio.fan_out(windows, read, workers=16,
+                                                   allowed=lambda: limiter.current)) as pages:
+            async for rows in pages:
+                await save(rows)
+```
+
+- Workers are tasks on one event loop, not threads. `run` must await its I/O or it holds every other worker up.
+- `AdaptiveLimiter.abefore` waits out a pause in one sleep and looks for a free slot every 50 ms (`paceline.gates.POLL_S`). `HeaderPacer`, `Interval` and `WindowLimit` book their slot and sleep for exactly the wait. A gate of your own with only `before()` still works: `aio.gate_before` runs it in a worker thread.
+- A gate guards its state with a lock held for a moment, never while waiting, so one gate can serve threads and tasks at once (an async web app and a threaded job sharing one `HeaderPacer`).
+- Leaving `async for` early doesn't stop `fan_out`'s workers until the generator is garbage collected. Wrap it in `contextlib.aclosing()`, as above, to stop them at once.
+- The fake-clock testing pattern below works the same with an async `sleep`: `async def asleep(s): clock.t += s`.
+
 ## Testing code that uses paceline
 
 Every gate takes a `clock`, and `call()`, `poll()` and the gates take a `sleep`, so tests can run on a fake clock without real waits:
@@ -197,6 +290,11 @@ paceline.call(fn, classify, gate=pacer, sleep=clock.sleep, clock=clock)
 ```
 
 Where no `sleep` is passed, paceline looks up `time.sleep` at call time, so `monkeypatch.setattr(time, "sleep", ...)` reaches it.
+
+## Versions
+
+- **0.2.0:** `drain` for parallel writes; `by_link`, `links` and `next_link` for Link-header paging; `paceline.aio` (async `call`, `poll`, `fan_out`, `drain` and pagers, `abefore` on every gate, `Steps.arun`). Nothing in 0.1.0 changed.
+- **0.1.0:** first version, taken out of vulndash.
 
 ## Running the tests
 

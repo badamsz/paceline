@@ -10,10 +10,12 @@ flowchart LR
         workitems[work items<br/>windows, ID ranges]
         classifyfn[classify<br/>response → Outcome]
         sinknode[sink<br/>database, files]
+        rowsnode[rows to write<br/>database cursor]
     end
     subgraph paceline
         fanout[fan_out<br/>worker threads]
-        pagers[by_cursor / by_page_number / by_offset]
+        drainnode[drain<br/>worker threads]
+        pagers[by_cursor / by_page_number /<br/>by_offset / by_link]
         retrycall[retry.call<br/>RetryPolicy, Backoff]
         gates{{gate<br/>AdaptiveLimiter · HeaderPacer ·<br/>WindowLimit · Interval · Chain}}
         spoolnode[Spool]
@@ -21,6 +23,7 @@ flowchart LR
         pollnode[poll]
     end
     apinode[(Rate-limited API)]
+    storenode[(Write target<br/>Trino, warehouse)]
 
     workitems --> fanout --> pagers --> retrycall
     retrycall -- before --> gates
@@ -33,20 +36,25 @@ flowchart LR
     stepsnode -- rerun step, recover --> sinknode
     spoolnode -. replay after a loss .-> sinknode
     pollnode -. reconnect .-> sinknode
+    rowsnode -- batches, read lazily --> drainnode
+    drainnode -- "run(batch, slot)" --> storenode
 ```
+
+`paceline.aio` has asyncio versions of the parts that wait (`call`, `poll`, `fan_out`, `drain`, the pagers, `Steps.arun`) and shares everything else: the gates, `Outcome`, `classify`, `Spool` and the header helpers.
 
 | Module | Holds | Depends on |
 | --- | --- | --- |
 | `outcome.py` | `Outcome` and its four kinds: `ok`, `throttled`, `error`, `other`. | nothing |
-| `headers.py` | Case-insensitive header reads, `retry_after` (epoch header, `Retry-After` seconds or HTTP date). | nothing |
-| `gates.py` | `AdaptiveLimiter`, `suggest_start`, `HeaderPacer`, `WindowLimit`, `Interval`, `Chain`. | outcome, headers |
+| `headers.py` | Case-insensitive header reads, `retry_after` (epoch header, `Retry-After` seconds or HTTP date), `links` and `next_link` (RFC 8288 `Link`). | nothing |
+| `gates.py` | `AdaptiveLimiter`, `suggest_start`, `HeaderPacer`, `WindowLimit`, `Interval`, `Chain`; each with `before` and `abefore`. | outcome, headers (and aio, at call time, for `Chain.abefore`) |
 | `retry.py` | `call`, `RetryPolicy`, `Backoff`, `RetryError`, `poll`, `TimedOut`. | outcome |
-| `parallel.py` | `fan_out`. | nothing |
-| `paging.py` | `by_cursor`, `by_page_number`, `by_offset`. | nothing |
+| `parallel.py` | `fan_out`, `drain`. | nothing |
+| `paging.py` | `by_cursor`, `by_page_number`, `by_offset`, `by_link`. | headers |
+| `aio.py` | `gate_before`, and async `call`, `poll`, `fan_out`, `drain`, `by_cursor`, `by_page_number`, `by_offset`, `by_link`. | outcome, retry, headers |
 | `spool.py` | `Spool`. | nothing |
 | `steps.py` | `Steps`, `GaveUp`. | nothing |
 
-The modules never import each other in a loop, and none imports anything outside the standard library. vulndash's test suite checks the second rule (`tests/test_imports.py::test_paceline_stands_alone`) so the package stays liftable.
+The modules never import each other in a loop at import time (`Chain.abefore` imports `aio` inside the method), and none imports anything outside the standard library. vulndash's test suite checks the second rule (`tests/test_imports.py::test_paceline_stands_alone`) so the package stays liftable.
 
 ## One call, step by step
 
@@ -91,13 +99,17 @@ Every attempt reports to the gate, retries included. That is what lets a limiter
 
 **The pool size is fixed; the allowed count moves.** `fan_out` starts `workers` threads once and asks `allowed()` before each item. Shrinking means workers wait instead of exiting, so the limit can rise again without new threads. Each worker reads an item to its end before taking another, because paging cursors expire (Spotlight's after about 15 minutes) and a half-read cursor that sits idle is the usual way to lose one.
 
+**Writes go the other way: drain.** `fan_out` takes its items up front, which suits a few hundred time windows but not millions of rows. `drain` reads its items lazily on the caller's thread (so they can come straight off a database cursor, which isn't thread-safe) and hands them to workers through a queue sized so that at most `backlog` are read and unfinished. Each worker keeps a fixed slot number, so a per-worker resource needs no pool or lock: vulndash's archive gives each slot its own Iceberg staging table, which is what stopped parallel INSERTs from losing commits to each other. A failure stops the reading at once but lets running items finish, so nothing is left half-sent when `drain` raises.
+
 **Bounded hand-off.** The queue between workers and the caller holds one result by default. A slow consumer then slows the workers instead of piling pages up in memory: memory stays near one page per worker.
 
 **Work can change shape.** `run` may return replacement items. Spotlight splits a time window in half when its cursor expires; the same mechanism retries an item whole or splits an ID batch around a bad ID. Already-emitted pages come again after a split, so consumers keep one copy by ID.
 
 **Failure recovery is a hook, not a framework.** `Steps` knows nothing about databases: it reruns a step when `is_lost(exc)` says so and calls `recover()`. The caller decides what reconnecting means (vulndash waits for the CNPG primary, retakes its advisory lock and restages from the `Spool`). Steps must be idempotent; a step that loses the connection `max_losses` times gives up, because it may be what is knocking the server over.
 
-**Testable without waiting.** Every component takes `clock` and `sleep`. When none is given, `time.sleep` is looked up at call time, not bound at import, so patching it in a test works.
+**asyncio beside threads, not instead.** Async clients are common enough to support, but rewriting the threaded core as async would push `async` into every sync caller. So `aio` is a second front end over the same state. The rule that makes it possible: a gate holds its lock only to read and book state, never while waiting. Each gate splits its wait into a booking step that returns the seconds to wait (`HeaderPacer.reserve`, `Interval.reserve`, `AdaptiveLimiter.try_acquire`) and a sleep, which is `time.sleep` in `before` and `await asyncio.sleep` in `abefore`. One gate can then serve threads and tasks at once. `AdaptiveLimiter` has nothing to book while it's full, so an async caller polls for a slot every `POLL_S` (50 ms) instead of waiting on the condition the threads use; a pause is still one sleep. The retry rules (`_retry_wait`, `_give_up`) are shared, so a sync and an async call give up in the same cases. A gate without `abefore` runs its `before` in a worker thread (`aio.gate_before`), so home-made gates keep working.
+
+**Testable without waiting.** Every component takes `clock` and `sleep` (an async `sleep` in `aio` and `abefore`). When none is given, `time.sleep` or `asyncio.sleep` is looked up at call time, not bound at import, so patching it in a test works. The async tests run each case with `asyncio.run`, so they need no pytest plugin.
 
 ## How vulndash uses it
 
@@ -114,11 +126,13 @@ Every attempt reports to the gate, retries included. That is what lets a limiter
 | `ingest._Spool` | `Spool` |
 | `ingest._Link.call` | `Steps`, with reconnect, lock and restage as `recover` |
 | `db.wait_for_database` | `poll` |
+| `archive._insert` (Trino archive writes) | `drain`, one staging table per slot, batches built from the Postgres cursor on the caller's thread |
+| `enrich._work` (NVD and vendor patch lookups) | `Interval` per source: 6.2 s between NVD calls without a key, 0.7 s with one, 0.3 s between live vendor calls; lookups answered from a cached feed aren't held up |
 
-Not moved yet: the Trino archive's parallel staging writers (`archive._insert`) and the enrichment loop's per-source delays. They would fit (`fan_out` and `Interval`), but the archive writer was just reworked around Iceberg commit conflicts and is better left to settle first.
+vulndash itself is synchronous, so it doesn't use `aio`.
 
 ## Extending it
 
 - **A new API:** write `classify`. If it reports its allowance in headers, use `HeaderPacer` with its header names; if it publishes fixed limits, `WindowLimit`; if you can't tell, `AdaptiveLimiter`.
-- **A new gate:** any object with `before(key, sleep) -> token` and `after(token, outcome) -> float | None`. `after` must be called for every `before`, which `call()` guarantees, even when `classify` raises.
-- **A new pager:** a generator over a fetch function that yields non-empty pages and stops on its own end condition.
+- **A new gate:** any object with `before(key, sleep) -> token` and `after(token, outcome) -> float | None`. `after` must be called for every `before`, which `call()` and `aio.call()` guarantee, even when `classify` raises or the task is cancelled. For async callers, add `async abefore(key, sleep)` that books under the lock and awaits outside it; without one, `aio` runs `before` in a thread.
+- **A new pager:** a generator over a fetch function that yields non-empty pages and stops on its own end condition, and the same as an async generator in `aio.py` (the two are kept side by side so their stop rules can't drift apart).

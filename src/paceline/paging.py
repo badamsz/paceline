@@ -3,8 +3,10 @@
 Pair them with retry.call inside fetch, and with parallel.fan_out to read
 several streams at once (one stream per work item).
 """
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
+
+from .headers import next_link
 
 
 def by_cursor(fetch: Callable[[Any], tuple[list, Any]], first: Any = None) -> Iterator[list]:
@@ -46,3 +48,25 @@ def by_offset(fetch: Callable[[int], tuple[list, int | None]], *, start: int = 0
         offset += len(items)
         if not items or (total is not None and offset >= total):
             return
+
+
+def by_link(fetch: Callable[[str], tuple[list, Mapping[str, str] | None]], first: str, *,
+            max_pages: int | None = None) -> Iterator[list]:
+    """fetch(url) -> (items, response headers), for APIs that put the next
+    page's URL in a Link header (rel="next"), as GitHub, GitLab and many REST
+    APIs do. Starts at `first`; relative next URLs are resolved against the
+    page they came from. Stops when there's no next link, at an empty page,
+    if a next link points back at a page already read, or after max_pages.
+
+    For a next URL in the response body instead (an OData @odata.nextLink, a
+    HAL _links.next), use by_cursor with the URL as the cursor.
+    """
+    url, seen = first, set()
+    while url and url not in seen:
+        seen.add(url)
+        items, headers = fetch(url)
+        if items:
+            yield items
+        if not items or (max_pages is not None and len(seen) >= max_pages):
+            return
+        url = next_link(headers, url)

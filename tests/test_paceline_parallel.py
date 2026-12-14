@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from paceline import fan_out
+from paceline import drain, fan_out
 
 
 def test_results_come_back_on_the_callers_thread():
@@ -87,3 +87,106 @@ def test_on_idle_is_called_while_waiting():
 
     assert list(fan_out([1], run, workers=1, on_idle=lambda: idle.append(1), idle_every=0.05)) == [1]
     assert idle
+
+
+# -- drain -------------------------------------------------------------------------
+
+
+def test_drain_runs_every_item_and_counts_them():
+    seen, lock = [], threading.Lock()
+
+    def run(item, slot):
+        with lock:
+            seen.append(item)
+
+    assert drain(range(100), run, workers=4) == 100
+    assert sorted(seen) == list(range(100))
+
+
+def test_drain_slots_are_per_worker_and_never_shared():
+    busy, lock, clash = set(), threading.Lock(), []
+
+    def run(item, slot):
+        assert 0 <= slot < 3
+        with lock:
+            if slot in busy:
+                clash.append(slot)
+            busy.add(slot)
+        time.sleep(0.002)
+        with lock:
+            busy.discard(slot)
+
+    drain(range(60), run, workers=3)
+    assert clash == []
+
+
+def test_drain_reads_items_lazily_and_bounds_the_backlog():
+    taken, finished, lock, peak = [0], [0], threading.Lock(), [0]
+
+    def items():
+        for i in range(50):
+            with lock:
+                taken[0] += 1
+                peak[0] = max(peak[0], taken[0] - finished[0])
+            yield i
+
+    def run(item, slot):
+        time.sleep(0.003)
+        with lock:
+            finished[0] += 1
+
+    assert drain(items(), run, workers=2, backlog=4) == 50
+    # backlog 4: 2 running and 2 queued, plus the one being handed over.
+    assert peak[0] <= 5
+
+
+def test_drain_items_run_off_the_callers_thread_and_after_each_on_it():
+    me, run_threads, tick_threads = threading.get_ident(), set(), set()
+    drain(range(10), lambda i, s: run_threads.add(threading.get_ident()), workers=2,
+          after_each=lambda: tick_threads.add(threading.get_ident()))
+    assert me not in run_threads
+    assert tick_threads == {me}
+
+
+def test_drain_stops_reading_after_a_failure_and_raises_it():
+    read = [0]
+
+    def items():
+        for i in range(10_000):
+            read[0] += 1
+            yield i
+
+    def run(item, slot):
+        if item == 5:
+            raise ValueError("bad batch")
+        time.sleep(0.001)
+
+    with pytest.raises(ValueError, match="bad batch"):
+        drain(items(), run, workers=2, backlog=4)
+    assert read[0] < 100
+
+
+def test_drain_raises_an_error_from_the_items_and_waits_for_running_ones():
+    finished, active = [], [0]
+
+    def items():
+        yield 1
+        yield 2
+        time.sleep(0.005)  # both started
+        raise RuntimeError("cursor lost")
+
+    def run(item, slot):
+        active[0] += 1
+        time.sleep(0.02)
+        finished.append(item)
+        active[0] -= 1
+
+    with pytest.raises(RuntimeError, match="cursor lost"):
+        drain(items(), run, workers=2)
+    # Already-started items ran to the end before drain returned.
+    assert sorted(finished) == [1, 2] and active[0] == 0
+    assert not [t for t in threading.enumerate() if t.name.startswith("paceline-") and t.is_alive()]
+
+
+def test_drain_with_no_items_returns_zero():
+    assert drain([], lambda i, s: None, workers=3) == 0

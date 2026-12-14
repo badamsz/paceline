@@ -6,10 +6,11 @@ OOM-killed. Steps.run(what, fn) runs fn, and when it fails because that
 dependency was lost (is_lost), calls recover() (reconnect, restore session
 state) and runs fn again. Each step must be safe to run twice. A step that
 loses the dependency max_losses times fails, in case the step itself is what
-knocks it over.
+knocks it over. Steps.arun(what, fn) does the same for a coroutine.
 """
+import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 log = logging.getLogger(__name__)
@@ -61,3 +62,27 @@ class Steps:
             else:
                 log.warning("lost the connection while %s (%s); recovering", what, cause)
             self.recover()
+
+    async def arun(self, what: str, fn: Callable[[], Awaitable[T]]) -> T:
+        """run() for coroutines: awaits fn(). recover may be a plain function
+        or a coroutine function; is_lost, broken and on_lost stay plain."""
+        losses = 0
+        while True:
+            try:
+                result = await fn()
+                if not (self.broken is not None and self.broken()):
+                    return result
+                cause = "the connection broke"
+            except Exception as exc:
+                if not self.is_lost(exc):
+                    raise
+                cause = _first_line(exc)
+            losses += 1
+            if losses >= self.max_losses:
+                raise self.give_up(what, losses, cause)
+            if self.on_lost is not None:
+                self.on_lost(what, cause)
+            else:
+                log.warning("lost the connection while %s (%s); recovering", what, cause)
+            if inspect.isawaitable(done := self.recover()):
+                await done

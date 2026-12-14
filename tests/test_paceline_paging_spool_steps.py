@@ -1,6 +1,6 @@
 import pytest
 
-from paceline import GaveUp, Spool, Steps, by_cursor, by_offset, by_page_number
+from paceline import GaveUp, Spool, Steps, by_cursor, by_link, by_offset, by_page_number
 
 
 def test_by_cursor():
@@ -17,6 +17,35 @@ def test_by_page_number():
 def test_by_offset():
     data = list(range(5))
     assert list(by_offset(lambda o: (data[o:o + 2], len(data)))) == [[0, 1], [2, 3], [4]]
+
+
+def test_by_link_follows_next_until_the_last_page():
+    pages = {
+        "https://api.x/items": (["a", "b"], {"Link": '</items?page=2>; rel="next"'}),
+        "https://api.x/items?page=2": (["c", "d"], {"Link": '<https://api.x/items?page=3>; rel="next"'}),
+        "https://api.x/items?page=3": (["e"], {"Link": '<https://api.x/items>; rel="first"'}),
+    }
+    fetched = []
+
+    def fetch(url):
+        fetched.append(url)
+        return pages[url]
+
+    assert list(by_link(fetch, "https://api.x/items")) == [["a", "b"], ["c", "d"], ["e"]]
+    assert len(fetched) == 3
+
+
+def test_by_link_stops_on_a_loop_an_empty_page_or_max_pages():
+    loop = lambda url: (["x"], {"Link": f'<{url}>; rel="next"'})  # noqa: E731
+    assert list(by_link(loop, "https://a/1")) == [["x"]]
+    assert list(by_link(lambda url: ([], {"Link": '<https://a/2>; rel="next"'}), "https://a/1")) == []
+    n = [0]
+
+    def endless(url):
+        n[0] += 1
+        return [n[0]], {"Link": f'<https://a/{n[0] + 1}>; rel="next"'}
+
+    assert list(by_link(endless, "https://a/1", max_pages=3)) == [[1], [2], [3]]
 
 
 def test_spool_replays_while_it_grows(tmp_path):

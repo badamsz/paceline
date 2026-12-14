@@ -110,21 +110,32 @@ def call(fn: Callable[[], T], classify: Classify, *, gate=None, key: str = "",
         if outcome.kind == OK:
             return result
         attempt += 1
-        wait = gate_wait if gate_wait is not None else outcome.wait
+        wait = _retry_wait(policy, attempt, outcome, gate_wait)
         if wait is None:
-            wait = policy.backoff.delay(attempt)
-        give_up = (outcome.kind not in policy.retry_on or attempt > policy.retries
-                   or (policy.max_wait is not None and wait > policy.max_wait))
-        if give_up:
-            if error is not None:
-                raise error
-            if fail is not None:
-                return fail(result, outcome)
-            raise RetryError(outcome, result)
+            return _give_up(result, error, outcome, fail)
         if on_retry is not None:
             on_retry(attempt, outcome, wait)
         if wait > 0 and not (policy.gate_waits and gate_wait is not None):
             (sleep or time.sleep)(wait)
+
+
+def _retry_wait(policy: RetryPolicy, attempt: int, outcome: Outcome, gate_wait: float | None) -> float | None:
+    """Seconds to wait before retry number `attempt`, or None to give up."""
+    wait = gate_wait if gate_wait is not None else outcome.wait
+    if wait is None:
+        wait = policy.backoff.delay(attempt)
+    if (outcome.kind not in policy.retry_on or attempt > policy.retries
+            or (policy.max_wait is not None and wait > policy.max_wait)):
+        return None
+    return wait
+
+
+def _give_up(result, error: BaseException | None, outcome: Outcome, fail):
+    if error is not None:
+        raise error
+    if fail is not None:
+        return fail(result, outcome)
+    raise RetryError(outcome, result)
 
 
 class TimedOut(RuntimeError):

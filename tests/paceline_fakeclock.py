@@ -14,3 +14,6 @@ class Clock:
     def sleep(self, s: float) -> None:
         self.slept.append(s)
         self.t += s
+
+    async def asleep(self, s: float) -> None:
+        self.sleep(s)
