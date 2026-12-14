@@ -307,4 +307,6 @@ CI (`.github/workflows/ci.yml`) runs ruff and the tests on Python 3.11 to 3.15 a
 1. Bump `version` in `pyproject.toml` and add a line under Versions.
 2. Merge to `main`, then tag it: `git tag v0.3.0 && git push origin v0.3.0`.
 3. CI checks the tag matches the version and makes a GitHub release with the wheel and sdist.
-4. In vulndash, move the submodule to the tag: `git -C packages/paceline fetch --tags && git -C packages/paceline checkout v0.3.0 && git add packages/paceline`.
+4. vulndash's Renovate opens a PR moving its `packages/paceline` submodule to the new tag (it tracks tags, not `main`). By hand: `git -C packages/paceline fetch --tags && git -C packages/paceline checkout v0.3.0`, set `branch = v0.3.0` in `.gitmodules`, and `git add .gitmodules packages/paceline`.
+
+Renovate (`renovate.json`) keeps the GitHub Actions current, automerging minor and patch updates once CI passes.
