@@ -1,4 +1,4 @@
-"""A fake clock for the paceline tests (not conftest.py: vulndash's tests have one)."""
+"""A fake clock for the paceline tests (kept out of conftest.py so a project that vendors the tests next to its own keeps its conftest)."""
 
 
 class Clock:

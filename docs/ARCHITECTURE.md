@@ -54,7 +54,7 @@ flowchart LR
 | `spool.py` | `Spool`. | nothing |
 | `steps.py` | `Steps`, `GaveUp`. | nothing |
 
-The modules never import each other in a loop at import time (`Chain.abefore` imports `aio` inside the method), and none imports anything outside the standard library. vulndash's test suite checks the second rule (`tests/test_imports.py::test_paceline_stands_alone`) so the package stays liftable.
+The modules never import each other in a loop at import time (`Chain.abefore` imports `aio` inside the method), and none imports anything outside the standard library. `tests/test_paceline_stdlib_only.py` checks the second rule, so the package drops into any project.
 
 ## One call, step by step
 
