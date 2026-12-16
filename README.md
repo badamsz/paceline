@@ -18,7 +18,7 @@ It was built for ingests that page hundreds of thousands of records through a co
 | Keep a local copy of fetched pages to replay after a failure | `Spool` |
 | Rerun a job's steps when a connection drops | `Steps` |
 
-How the parts fit together, and why they work the way they do, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). A complete, runnable ingest is in [examples/paced_ingest.py](examples/paced_ingest.py), and an asyncio one that pages by Link header and writes with `drain` is in [examples/async_ingest.py](examples/async_ingest.py).
+New to paceline? [docs/USAGE.md](docs/USAGE.md) walks from one paced call to a parallel ingest, with recipes, settings and troubleshooting. How the parts fit together, and why they work the way they do, is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). A complete, runnable ingest is in [examples/paced_ingest.py](examples/paced_ingest.py), and an asyncio one that pages by Link header and writes with `drain` is in [examples/async_ingest.py](examples/async_ingest.py).
 
 ## Install
 
